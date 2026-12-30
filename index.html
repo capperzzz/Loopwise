@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Loopwise run planner</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;600;700&display=swap">
+<style>
+:root{--bg:#fbfcf8;--ink:#16261c;--line:#cbd6c8;--go:#b0137f;--soft:#eef3e9;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#142019;--ink:#edf3e9;--line:#35493b;--go:#e0409f;--soft:#1d2e23;color-scheme:dark}}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--ink);font:16px Barlow,system-ui,sans-serif}
+#map{flex:1;min-height:38%}
+main{overflow:auto;max-height:62%;padding:14px 16px calc(14px + env(safe-area-inset-bottom))}
+.km{display:flex;align-items:baseline;gap:8px}
+#km{width:4.5ch;font:700 52px Barlow,sans-serif;border:0;border-bottom:3px solid var(--go);background:none;color:inherit}
+fieldset{border:0;padding:0;margin:12px 0;display:flex;flex-wrap:wrap;gap:8px}
+label.chip{border:1px solid var(--line);border-radius:6px;padding:9px 12px}
+label.chip:has(:checked){background:var(--soft);border-color:var(--go)}
+input{accent-color:var(--go)}
+button{font:600 16px Barlow,sans-serif;padding:12px;border-radius:8px;border:1px solid var(--line);background:var(--soft);color:inherit;width:100%;margin-top:8px}
+#make{background:var(--go);border-color:var(--go);color:#fff;font-size:19px}
+button:disabled{opacity:.5}
+details{margin-top:14px}details input{width:100%;padding:10px;margin-top:8px;font:inherit}
+#out{font-weight:600}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<main>
+<div class="km"><input id="km" type="number" min="1" max="50" step="0.5" value="5" aria-label="Distance in kilometres"><span>kilometres</span></div>
+<fieldset aria-label="Run type">
+<label class="chip"><input type="radio" name="type" value="loop" checked> Loop</label>
+<label class="chip"><input type="radio" name="type" value="constant"> Constant</label>
+<label class="chip"><input type="checkbox" id="hills"> Avoid hills</label>
+<label class="chip"><input type="checkbox" id="roads"> Avoid roads</label>
+</fieldset>
+<button id="make">Make my route</button>
+<p id="out" role="status">Finding your location. You can also tap the map to set a start.</p>
+<button id="gpx" hidden>Download GPX file</button>
+<details>
+<summary>Strava</summary>
+<p id="stats">Connect to use your recent runs. Enter the details from your Strava API settings page. They stay in this browser.</p>
+<input id="cid" inputmode="numeric" placeholder="Client ID">
+<input id="secret" type="password" placeholder="Client secret">
+<button id="connect">Connect Strava</button>
+<button id="forget">Disconnect on this device</button>
+</details>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const $=id=>document.getElementById(id), say=t=>$('out').textContent=t;
+const VH='https://valhalla1.openstreetmap.de/';
+const store={get(k){try{return JSON.parse(localStorage.getItem(k))}catch(e){return null}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
+const map=L.map('map').setView([-27.47,153.02],13);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap contributors. Routing: Valhalla (FOSSGIS)'}).addTo(map);
+let start,dot,line,route=[],runs=[],pace=null,turn=0;
+
+function setStart(p){start=p;dot?dot.setLatLng(p):dot=L.circleMarker(p,{radius:9,color:'#fff',fillColor:'#b0137f',fillOpacity:1}).addTo(map);say('Start set. Choose a distance.')}
+map.on('click',e=>setStart([e.latlng.lat,e.latlng.lng]));
+navigator.geolocation?.getCurrentPosition(g=>{const p=[g.coords.latitude,g.coords.longitude];setStart(p);map.setView(p,15)},
+ ()=>say('Location is unavailable. Tap the map to set your start.'),{enableHighAccuracy:true,timeout:15000});
+
+const rad=d=>d*Math.PI/180;
+function move([lat,lon],km,brg){return[lat+km*Math.cos(rad(brg))/111.32,lon+km*Math.sin(rad(brg))/(111.32*Math.cos(rad(lat)))]}
+function decode(s,prec){let i=0,lat=0,lon=0,out=[];const next=()=>{let r=0,sh=0,b;do{b=s.charCodeAt(i++)-63;r|=(b&31)<<sh;sh+=5}while(b>=32);return r&1?~(r>>1):r>>1};while(i<s.length){lat+=next();lon+=next();out.push([lat/prec,lon/prec])}return out}
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+async function ask(path,body){await wait(1100);const r=await fetch(VH+path+'?json='+encodeURIComponent(JSON.stringify(body)));if(!r.ok)throw Error(r.status);return r.json()}
+
+async function path(points){
+ const roads=$('roads').checked;
+ const d=await ask('route',{locations:points.map((p,i)=>({lat:p[0],lon:p[1],type:i&&i<points.length-1?'through':'break'})),
+  costing:'pedestrian',costing_options:{pedestrian:{use_hills:$('hills').checked?0:.5,walkway_factor:roads?.3:.8,sidewalk_factor:roads?.6:.85,use_tracks:roads?1:.5,use_ferry:0}},units:'kilometers'});
+ return{km:d.trip.summary.length,pts:d.trip.legs.flatMap(l=>decode(l.shape,1e6))};
+}
+async function climb(pts){
+ const step=Math.ceil(pts.length/150);
+ try{const d=await ask('height',{shape:pts.filter((_,i)=>i%step==0).map(p=>({lat:p[0],lon:p[1]}))});
+  let base=d.height[0],up=0;for(const h of d.height){if(h==null)continue;if(h-base>3){up+=h-base;base=h}else if(base-h>3)base=h}return Math.round(up)}catch(e){return null}
+}
+// Prefer compass directions that recent Strava runs have visited least
+function bearings(){
+ const used=Array(8).fill(0);
+ for(const r of runs)for(const p of r){const y=p[0]-start[0],x=(p[1]-start[1])*Math.cos(rad(start[0]));if(Math.hypot(x,y)>.003&&Math.hypot(x,y)<.1)used[Math.round((Math.atan2(x,y)*180/Math.PI+360)/45)%8]++}
+ const order=[...used.keys()].map(i=>[used[i]+Math.random()*.1,i*45]).sort((a,b)=>a[0]-b[0]).map(a=>a[1]);
+ const k=turn++*2%8;return[order[k],order[(k+1)%8]];
+}
+
+$('make').onclick=async()=>{
+ const want=+$('km').value;
+ if(!start)return say('Set a start first by tapping the map.');
+ if(!(want>=1&&want<=50))return say('Enter a distance from 1 to 50 km.');
+ const loop=document.querySelector('[name=type]:checked').value=='loop';
+ $('make').disabled=true;say('Mapping footpaths. This can take 15 seconds.');
+ const found=[];
+ for(const b of bearings()){
+  let size=loop?want/(2*Math.PI*1.25):want/1.3;
+  for(let n=0;n<3;n++){
+   try{
+    let pts;
+    if(loop){const c=move(start,size,b);pts=[start,move(c,size,b+270),move(c,size,b),move(c,size,b+90),start]}
+    else pts=[start,move(start,size,b)];
+    const r=await path(pts);r.err=Math.abs(r.km-want)/want;found.push(r);
+    if(r.err<.07)break;
+    size*=Math.min(1.6,Math.max(.6,want/r.km));
+   }catch(e){size*=.85}
+  }
+ }
+ $('make').disabled=false;
+ if(!found.length)return say('No route found. Check your connection, move the start onto a street or path, or try again shortly.');
+ found.sort((a,b)=>a.err-b.err);
+ const top=found.slice(0,$('hills').checked?3:1);
+ for(const r of top)r.up=await climb(r.pts);
+ if($('hills').checked)top.sort((a,b)=>(a.err+(a.up??0)/a.km/100)-(b.err+(b.up??0)/b.km/100));
+ const best=top[0];route=best.pts;
+ line?.remove();line=L.polyline(route,{color:'#b0137f',weight:6,opacity:.85}).addTo(map);map.fitBounds(line.getBounds(),{padding:[20,20]});
+ say(`${best.km.toFixed(1)} km ${loop?'loop':'one way'}`+(best.up!=null?`, about ${best.up} m of climbing`:'')+(pace?`, about ${Math.round(best.km*pace)} min at your pace`:'')+(best.err>.15?'. This is the closest match available here':'')+'. Tap again for another.');
+ $('gpx').hidden=false;
+};
+
+$('gpx').onclick=()=>{
+ const x=`<?xml version="1.0"?><gpx version="1.1" creator="Loopwise" xmlns="http://www.topografix.com/GPX/1/1"><trk><name>Loopwise run</name><trkseg>${route.map(p=>`<trkpt lat="${p[0]}" lon="${p[1]}"/>`).join('')}</trkseg></trk></gpx>`;
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([x],{type:'application/gpx+xml'}));a.download='run.gpx';a.click();
+};
+
+async function token(extra){
+ const k=store.get('keys');
+ const r=await fetch('https://www.strava.com/oauth/token',{method:'POST',body:new URLSearchParams({client_id:k.id,client_secret:k.secret,...extra})});
+ if(!r.ok)throw Error(r.status);const t=await r.json();store.set('refresh',t.refresh_token);return t.access_token;
+}
+async function loadRuns(access){
+ const r=await fetch('https://www.api-v3.strava.com/athlete/activities?per_page=50',{headers:{Authorization:'Bearer '+access}});
+ if(!r.ok)throw Error(r.status);
+ const list=(await r.json()).filter(a=>/Run/.test(a.sport_type)&&a.distance>0);
+ if(!list.length){$('stats').textContent='Connected, with no recent runs found.';return}
+ const km=list.reduce((s,a)=>s+a.distance,0)/1000;
+ pace=list.reduce((s,a)=>s+a.moving_time,0)/60/km;
+ runs=list.map(a=>decode(a.map?.summary_polyline||'',1e5));
+ $('km').value=Math.round(km/list.length*2)/2;
+ $('stats').textContent=`${list.length} recent runs loaded. Your distance is set to your average, and new routes favour areas you run less.`;
+}
+$('connect').onclick=()=>{
+ const id=$('cid').value.trim(),secret=$('secret').value.trim();
+ if(!id||!secret)return $('stats').textContent='Enter both the client ID and client secret.';
+ store.set('keys',{id,secret});
+ location.href='https://www.strava.com/oauth/authorize?'+new URLSearchParams({client_id:id,response_type:'code',redirect_uri:location.origin+location.pathname,scope:'activity:read'});
+};
+$('forget').onclick=()=>{try{localStorage.removeItem('keys');localStorage.removeItem('refresh')}catch(e){}location.reload()};
+(async()=>{
+ const code=new URLSearchParams(location.search).get('code'),saved=store.get('refresh');
+ if(code)history.replaceState(null,'',location.pathname);
+ if(!store.get('keys')||!(code||saved))return;
+ try{await loadRuns(await token(code?{code,grant_type:'authorization_code'}:{refresh_token:saved,grant_type:'refresh_token'}))}
+ catch(e){$('stats').textContent='Strava did not connect. Check your details and subscription, then try Connect again.'}
+})();
+</script>
+</body>
+</html>
